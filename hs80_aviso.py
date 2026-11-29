@@ -1,12 +1,19 @@
 """Painel de bateria para Corsair HS80 RGB Wireless (modelo original)."""
 
 import queue
+import os
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
 from datetime import datetime
+from pathlib import Path
+import winreg
 
 import hid
+import pystray
+from PIL import Image, ImageDraw, ImageFont
 
 VENDOR_ID = 0x1B1C
 RECEIVER_PID = 0x0A6B
@@ -23,6 +30,8 @@ MUTED = "#8290aa"
 ACCENT = "#67e8c2"
 BLUE = "#69a7ff"
 AMBER = "#ffca70"
+STARTUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_NAME = "CorsairHS80BatteryMonitor"
 
 
 def find_devices():
@@ -63,28 +72,125 @@ def read_battery(item):
         device.close()
 
 
+def tray_image(level):
+    image = Image.new("RGBA", (64, 64), (11, 16, 32, 255))
+    draw = ImageDraw.Draw(image)
+    color = (255, 202, 112) if level is not None and level < 30 else (103, 232, 194)
+    draw.rounded_rectangle((2, 2, 62, 62), radius=16, fill=(20, 28, 46), outline=(44, 59, 82), width=2)
+    draw.arc((9, 9, 55, 55), start=0, end=359, fill=(48, 62, 84), width=5)
+    if level is not None:
+        draw.arc((9, 9, 55, 55), start=-90, end=-90 + max(2, min(100, level)) * 3.6,
+                 fill=color, width=5)
+    font_path = r"C:\Windows\Fonts\segoeuib.ttf"
+    try:
+        font = ImageFont.truetype(font_path, 22 if level is None or level < 100 else 17)
+    except OSError:
+        font = ImageFont.load_default()
+    label = "--" if level is None else f"{level:.0f}"
+    draw.text((32, 33), label, fill=(238, 243, 255), font=font, anchor="mm")
+    return image
+
+
+def startup_command():
+    executable = sys.executable
+    if executable.lower().endswith("python.exe"):
+        windowless = executable[:-10] + "pythonw.exe"
+        if os.path.isfile(windowless):
+            executable = windowless
+    script = str(Path(__file__).resolve())
+    return subprocess.list2cmdline([executable, script, "--minimized"])
+
+
+def startup_enabled():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_KEY, 0, winreg.KEY_READ) as key:
+            winreg.QueryValueEx(key, STARTUP_NAME)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def set_startup(enabled):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, STARTUP_NAME, 0, winreg.REG_SZ, startup_command())
+        else:
+            try:
+                winreg.DeleteValue(key, STARTUP_NAME)
+            except FileNotFoundError:
+                pass
+
+
 class Hs80Panel:
-    def __init__(self, root):
+    def __init__(self, root, start_minimized=False):
         self.root = root
         self.root.title("HS80 • Monitor de bateria")
-        self.root.geometry("500x730")
-        self.root.minsize(460, 690)
+        self.root.geometry("500x780")
+        self.root.minsize(460, 740)
         self.root.configure(bg=BG)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        if start_minimized:
+            self.root.withdraw()
 
         self.results = queue.Queue()
         self.read_lock = threading.Lock()
         self.auto = tk.BooleanVar(value=True)
+        self.startup = tk.BooleanVar(value=startup_enabled())
         self.busy = False
         self.closed = False
         self.was_full = False
         self.level = None
+        self.tray_icon = None
 
         self._build()
+        self._setup_tray()
         self.root.after(500, self.refresh)
         self.root.after(POLL_SECONDS * 1000, self._auto_tick)
         self.root.after(100, self._drain_results)
         self._animate_ring()
+
+    def _setup_tray(self):
+        menu = pystray.Menu(
+            pystray.MenuItem(lambda item: self._tray_status(), None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Abrir monitor", self._tray_open, default=True),
+            pystray.MenuItem("Consultar agora", self._tray_refresh),
+            pystray.MenuItem("Sair", self._tray_exit),
+        )
+        self.tray_icon = pystray.Icon(
+            "Corsair HS80 Battery Monitor", tray_image(None),
+            "Corsair HS80: aguardando leitura", menu=menu,
+        )
+        try:
+            self.tray_icon.run_detached()
+        except Exception:
+            self.tray_icon = None
+
+    def _tray_status(self):
+        if self.level is None:
+            return "HS80: aguardando leitura"
+        return f"Bateria do HS80: {self.level:.0f}%"
+
+    def _update_tray(self):
+        if self.tray_icon is None:
+            return
+        self.tray_icon.icon = tray_image(self.level)
+        self.tray_icon.title = self._tray_status()
+        self.tray_icon.update_menu()
+
+    def _tray_open(self, icon, item):
+        self.root.after(0, self.show_window)
+
+    def _tray_refresh(self, icon, item):
+        self.root.after(0, self.refresh)
+
+    def _tray_exit(self, icon, item):
+        self.root.after(0, self.exit_app)
+
+    def show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
 
     def _build(self):
         outer = tk.Frame(self.root, bg=BG, padx=28, pady=24)
@@ -163,8 +269,18 @@ class Hs80Panel:
         )
         self.auto_button.pack(side="left", fill="x", expand=True, padx=(7, 0))
 
-        tk.Label(outer, text="Atualização automática a cada 20 s   •   HS80 RGB Wireless",
-                 bg=BG, fg="#697891", font=("Segoe UI", 8)).pack(pady=(18, 0))
+        footer = tk.Frame(outer, bg=BG)
+        footer.pack(fill="x", pady=(14, 0))
+        tk.Checkbutton(
+            footer, text="Iniciar com o Windows", variable=self.startup,
+            command=self.toggle_startup, bg=BG, fg=TEXT, selectcolor=CARD_HI,
+            activebackground=BG, activeforeground=TEXT, highlightthickness=0,
+            font=("Segoe UI", 9), cursor="hand2",
+        ).pack(side="left")
+        tk.Label(footer, text="Atualiza a cada 20 s", bg=BG, fg="#697891",
+                 font=("Segoe UI", 8)).pack(side="right", padx=(4, 0))
+        tk.Label(outer, text="Ao fechar, o monitor continua na área de notificação.",
+                 bg=BG, fg="#697891", font=("Segoe UI", 8)).pack(anchor="w", pady=(7, 0))
 
     def _detail_card(self, parent, title, value):
         card = tk.Frame(parent, bg=CARD, padx=14, pady=12)
@@ -262,6 +378,7 @@ class Hs80Panel:
             _, level, connection = result
             self.level = level
             self._draw_gauge(level)
+            self._update_tray()
             self.runtime_value.configure(text=self._format_runtime(level))
             self.status.configure(text="Conectado e recebendo dados", fg=ACCENT)
             self.updated.configure(text=f"Atualizado às {datetime.now():%H:%M:%S}")
@@ -272,6 +389,11 @@ class Hs80Panel:
             if level >= 100 and not self.was_full:
                 self.banner.pack(fill="x", pady=(0, 4), after=self.hero)
                 self.root.bell()
+                if self.tray_icon is not None:
+                    try:
+                        self.tray_icon.notify("O headset chegou a 100% de carga.", "Corsair HS80")
+                    except Exception:
+                        pass
                 self.was_full = True
             elif level < 100:
                 self.banner.pack_forget()
@@ -279,11 +401,13 @@ class Hs80Panel:
         elif state == "missing":
             self.level = None
             self._draw_gauge(None)
+            self._update_tray()
             self.runtime_value.configure(text="Aguardando nível da bateria")
             self.status.configure(text="Receptor USB não encontrado", fg=AMBER)
             self.connection_card.winfo_children()[-1].configure(text="Desconectado")
             self.live_dot.configure(text="●  OFFLINE", fg=AMBER)
         elif state == "unavailable":
+            self._update_tray()
             self.runtime_value.configure(text="Sem estimativa")
             self.status.configure(text="Headset detectado, sem resposta de bateria", fg=AMBER)
             self.connection_card.winfo_children()[-1].configure(text="Sem resposta")
@@ -303,14 +427,33 @@ class Hs80Panel:
             self.auto_button.configure(text="Retomar automático")
             self.refresh_card.winfo_children()[-1].configure(text="Automático pausado")
 
+    def toggle_startup(self):
+        try:
+            set_startup(self.startup.get())
+        except OSError as exc:
+            self.startup.set(not self.startup.get())
+            self.status.configure(text=f"Não foi possível alterar a inicialização: {exc}", fg=AMBER)
+
     def close(self):
+        if self.tray_icon is not None:
+            self.root.withdraw()
+        else:
+            self.exit_app()
+
+    def exit_app(self):
         self.closed = True
+        if self.tray_icon is not None:
+            self.tray_icon.stop()
         self.root.destroy()
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--minimized", action="store_true", help="inicia oculto na área de notificação")
+    args = parser.parse_args()
     root = tk.Tk()
-    Hs80Panel(root)
+    Hs80Panel(root, start_minimized=args.minimized)
     root.mainloop()
 
 
