@@ -1,0 +1,318 @@
+"""Painel de bateria para Corsair HS80 RGB Wireless (modelo original)."""
+
+import queue
+import threading
+import time
+import tkinter as tk
+from datetime import datetime
+
+import hid
+
+VENDOR_ID = 0x1B1C
+RECEIVER_PID = 0x0A6B
+HEADSET_PID = 0x0A69
+USAGE_PAGE = 0xFF42
+POLL_SECONDS = 20
+RATED_HOURS = 20  # autonomia máxima anunciada pela Corsair para o HS80 RGB Wireless original
+
+BG = "#0b1020"
+CARD = "#141c2e"
+CARD_HI = "#1b2740"
+TEXT = "#eef3ff"
+MUTED = "#8290aa"
+ACCENT = "#67e8c2"
+BLUE = "#69a7ff"
+AMBER = "#ffca70"
+
+
+def find_devices():
+    devices = hid.enumerate(VENDOR_ID, 0)
+    candidates = [
+        item for item in devices
+        if item.get("product_id") in (RECEIVER_PID, HEADSET_PID)
+        and item.get("usage_page") == USAGE_PAGE
+        and item.get("usage") == 1
+        and item.get("interface_number", -1) == 3
+    ]
+    # Prefer direct USB; fall back to the wireless receiver.
+    candidates.sort(key=lambda item: item["product_id"] != HEADSET_PID)
+    return candidates
+
+
+def read_battery(item):
+    endpoint = 0x09 if item["product_id"] == RECEIVER_PID else 0x08
+    device = hid.device()
+    device.open_path(item["path"])
+    try:
+        device.set_nonblocking(0)
+        packet = bytearray(64)
+        packet[0:4] = bytes((0x02, endpoint, 0x02, 0x0F))
+        if device.write(packet) < 0:
+            return None
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            response = device.read(64, 200)
+            if len(response) >= 6 and response[0] == 0x01:
+                expected_channel = endpoint - 0x08
+                if response[1] == expected_channel and response[2:4] == [0x02, 0x00]:
+                    tenths = response[4] | (response[5] << 8)
+                    if 0 <= tenths <= 1000:
+                        return tenths / 10
+        return None
+    finally:
+        device.close()
+
+
+class Hs80Panel:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("HS80 • Monitor de bateria")
+        self.root.geometry("500x730")
+        self.root.minsize(460, 690)
+        self.root.configure(bg=BG)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.results = queue.Queue()
+        self.read_lock = threading.Lock()
+        self.auto = tk.BooleanVar(value=True)
+        self.busy = False
+        self.closed = False
+        self.was_full = False
+        self.level = None
+
+        self._build()
+        self.root.after(500, self.refresh)
+        self.root.after(POLL_SECONDS * 1000, self._auto_tick)
+        self.root.after(100, self._drain_results)
+        self._animate_ring()
+
+    def _build(self):
+        outer = tk.Frame(self.root, bg=BG, padx=28, pady=24)
+        outer.pack(fill="both", expand=True)
+
+        head = tk.Frame(outer, bg=BG)
+        head.pack(fill="x")
+        mark = tk.Canvas(head, width=46, height=46, bg=BG, highlightthickness=0)
+        mark.pack(side="left")
+        mark.create_oval(3, 3, 43, 43, fill=CARD_HI, outline="")
+        mark.create_text(23, 23, text="⌁", fill=ACCENT, font=("Segoe UI Symbol", 25, "bold"))
+        titles = tk.Frame(head, bg=BG)
+        titles.pack(side="left", padx=11)
+        tk.Label(titles, text="HS80  /  BATERIA", bg=BG, fg=TEXT,
+                 font=("Segoe UI", 13, "bold")).pack(anchor="w")
+        tk.Label(titles, text="Monitor do headset sem fio", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 9)).pack(anchor="w", pady=(2, 0))
+        self.live_dot = tk.Label(head, text="●  AO VIVO", bg=BG, fg=ACCENT,
+                                 font=("Segoe UI", 9, "bold"))
+        self.live_dot.pack(side="right", anchor="n", pady=8)
+
+        self.hero = tk.Frame(outer, bg=CARD, highlightthickness=1, highlightbackground="#202c43")
+        self.hero.pack(fill="x", pady=(25, 14))
+        self.gauge = tk.Canvas(self.hero, width=250, height=250, bg=CARD, highlightthickness=0)
+        self.gauge.pack(pady=(18, 1))
+        self.value_text = self.gauge.create_text(125, 111, text="--%", fill=TEXT,
+                                                  font=("Segoe UI", 42, "bold"))
+        self.sub_text = self.gauge.create_text(125, 154, text="AGUARDANDO LEITURA", fill=MUTED,
+                                                font=("Segoe UI", 9, "bold"))
+        self.status = tk.Label(self.hero, text="Procurando seu headset…", bg=CARD, fg=MUTED,
+                               font=("Segoe UI", 11))
+        self.status.pack(pady=(0, 5))
+        self.updated = tk.Label(self.hero, text="", bg=CARD, fg=MUTED,
+                                font=("Segoe UI", 9))
+        self.updated.pack(pady=(0, 18))
+
+        self.banner = tk.Frame(outer, bg="#12342f", padx=14, pady=12)
+        self.banner_text = tk.Label(self.banner, text="✓  Carga completa — pode desconectar o headset",
+                                    bg="#12342f", fg=ACCENT, font=("Segoe UI", 10, "bold"))
+        self.banner_text.pack(anchor="w")
+
+        details = tk.Frame(outer, bg=BG)
+        details.pack(fill="x", pady=(13, 12))
+        self.connection_card = self._detail_card(details, "CONEXÃO", "Buscando dispositivo")
+        self.connection_card.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.refresh_card = self._detail_card(details, "PRÓXIMA LEITURA", "Em até 20 segundos")
+        self.refresh_card.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        runtime = tk.Frame(outer, bg=CARD, padx=15, pady=11)
+        runtime.pack(fill="x", pady=(0, 12))
+        runtime_left = tk.Frame(runtime, bg=CARD)
+        runtime_left.pack(side="left", fill="x", expand=True)
+        tk.Label(runtime_left, text="AUTONOMIA ESTIMADA", bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8, "bold")).pack(anchor="w")
+        self.runtime_value = tk.Label(runtime_left, text="Aguardando nível da bateria",
+                                      bg=CARD, fg=TEXT, font=("Segoe UI", 13, "bold"))
+        self.runtime_value.pack(anchor="w", pady=(4, 0))
+        tk.Label(runtime, text="≈", bg=CARD, fg=ACCENT,
+                 font=("Segoe UI", 22, "bold")).pack(side="right", padx=(8, 2))
+        self.runtime_note = tk.Label(outer, text="Estimativa baseada na autonomia máxima anunciada; o uso real varia.",
+                                     bg=BG, fg="#697891", font=("Segoe UI", 8))
+        self.runtime_note.pack(anchor="w", pady=(0, 3))
+
+        controls = tk.Frame(outer, bg=BG)
+        controls.pack(fill="x", pady=(3, 0))
+        self.refresh_button = tk.Button(
+            controls, text="↻   Consultar agora", command=self.refresh,
+            bg=ACCENT, fg="#092019", activebackground="#8af2d2", activeforeground="#092019",
+            relief="flat", bd=0, cursor="hand2", font=("Segoe UI", 10, "bold"), pady=12,
+        )
+        self.refresh_button.pack(side="left", fill="x", expand=True, padx=(0, 7))
+        self.auto_button = tk.Button(
+            controls, text="Pausar automático", command=self.toggle_auto,
+            bg=CARD_HI, fg=TEXT, activebackground="#263653", activeforeground=TEXT,
+            relief="flat", bd=0, cursor="hand2", font=("Segoe UI", 9), pady=12,
+        )
+        self.auto_button.pack(side="left", fill="x", expand=True, padx=(7, 0))
+
+        tk.Label(outer, text="Atualização automática a cada 20 s   •   HS80 RGB Wireless",
+                 bg=BG, fg="#697891", font=("Segoe UI", 8)).pack(pady=(18, 0))
+
+    def _detail_card(self, parent, title, value):
+        card = tk.Frame(parent, bg=CARD, padx=14, pady=12)
+        tk.Label(card, text=title, bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8, "bold")).pack(anchor="w")
+        label = tk.Label(card, text=value, bg=CARD, fg=TEXT,
+                         font=("Segoe UI", 10, "bold"))
+        label.pack(anchor="w", pady=(5, 0))
+        return card
+
+    def _draw_gauge(self, value):
+        c = self.gauge
+        c.delete("ring")
+        c.create_oval(26, 26, 224, 224, outline="#26334b", width=12, tags="ring")
+        if value is not None:
+            color = ACCENT if value >= 30 else AMBER
+            c.create_arc(26, 26, 224, 224, start=90, extent=-max(1, min(value, 100)) * 3.6,
+                         style="arc", outline=color, width=12, tags="ring")
+            c.itemconfigure(self.value_text, text=f"{value:.0f}%")
+            c.itemconfigure(self.sub_text, text="BATERIA ATUAL")
+        else:
+            c.itemconfigure(self.value_text, text="--%")
+            c.itemconfigure(self.sub_text, text="AGUARDANDO LEITURA")
+
+    def _format_runtime(self, level):
+        if level <= 0:
+            return "Quase sem bateria"
+        remaining_minutes = round(RATED_HOURS * 60 * level / 100)
+        hours, minutes = divmod(remaining_minutes, 60)
+        if hours and minutes:
+            return f"Até {hours} h {minutes:02d} min"
+        if hours:
+            return f"Até {hours} h restantes"
+        return f"Até {minutes} min restantes"
+
+    def _animate_ring(self):
+        # Tk redraws with each state change; keeping the gauge static is easier to read.
+        self._draw_gauge(self.level)
+
+    def _auto_tick(self):
+        if self.closed:
+            return
+        if self.auto.get() and not self.busy:
+            self.refresh()
+        self.root.after(POLL_SECONDS * 1000, self._auto_tick)
+
+    def refresh(self):
+        if self.busy or self.closed:
+            return
+        self.busy = True
+        self.refresh_button.configure(state="disabled", text="Consultando…")
+        self.status.configure(text="Consultando bateria do headset…", fg=BLUE)
+        threading.Thread(target=self._read_worker, daemon=True).start()
+
+    def _read_worker(self):
+        if not self.read_lock.acquire(blocking=False):
+            self.results.put(("error", "Consulta já em andamento"))
+            return
+        try:
+            items = find_devices()
+            if not items:
+                self.results.put(("missing", None))
+                return
+            for item in items:
+                try:
+                    level = read_battery(item)
+                except Exception:
+                    level = None
+                if level is not None:
+                    name = "USB direto" if item["product_id"] == HEADSET_PID else "Receptor sem fio"
+                    self.results.put(("ok", level, name))
+                    return
+            self.results.put(("unavailable", None))
+        except Exception as exc:
+            self.results.put(("error", str(exc)))
+        finally:
+            self.read_lock.release()
+
+    def _drain_results(self):
+        if self.closed:
+            return
+        try:
+            while True:
+                result = self.results.get_nowait()
+                self._handle_result(result)
+        except queue.Empty:
+            pass
+        self.root.after(100, self._drain_results)
+
+    def _handle_result(self, result):
+        self.busy = False
+        self.refresh_button.configure(state="normal", text="↻   Consultar agora")
+        state = result[0]
+        if state == "ok":
+            _, level, connection = result
+            self.level = level
+            self._draw_gauge(level)
+            self.runtime_value.configure(text=self._format_runtime(level))
+            self.status.configure(text="Conectado e recebendo dados", fg=ACCENT)
+            self.updated.configure(text=f"Atualizado às {datetime.now():%H:%M:%S}")
+            self.connection_card.winfo_children()[-1].configure(text=connection)
+            self.refresh_card.winfo_children()[-1].configure(
+                text="Monitoramento ativo" if self.auto.get() else "Automático pausado")
+            self.live_dot.configure(text="●  AO VIVO", fg=ACCENT)
+            if level >= 100 and not self.was_full:
+                self.banner.pack(fill="x", pady=(0, 4), after=self.hero)
+                self.root.bell()
+                self.was_full = True
+            elif level < 100:
+                self.banner.pack_forget()
+                self.was_full = False
+        elif state == "missing":
+            self.level = None
+            self._draw_gauge(None)
+            self.runtime_value.configure(text="Aguardando nível da bateria")
+            self.status.configure(text="Receptor USB não encontrado", fg=AMBER)
+            self.connection_card.winfo_children()[-1].configure(text="Desconectado")
+            self.live_dot.configure(text="●  OFFLINE", fg=AMBER)
+        elif state == "unavailable":
+            self.runtime_value.configure(text="Sem estimativa")
+            self.status.configure(text="Headset detectado, sem resposta de bateria", fg=AMBER)
+            self.connection_card.winfo_children()[-1].configure(text="Sem resposta")
+            self.live_dot.configure(text="●  AGUARDANDO", fg=AMBER)
+        else:
+            self.status.configure(text="Não foi possível consultar o headset", fg=AMBER)
+            self.connection_card.winfo_children()[-1].configure(text="Erro de leitura")
+            self.live_dot.configure(text="●  ATENÇÃO", fg=AMBER)
+
+    def toggle_auto(self):
+        self.auto.set(not self.auto.get())
+        if self.auto.get():
+            self.auto_button.configure(text="Pausar automático")
+            self.refresh_card.winfo_children()[-1].configure(text="Monitoramento ativo")
+            self.refresh()
+        else:
+            self.auto_button.configure(text="Retomar automático")
+            self.refresh_card.winfo_children()[-1].configure(text="Automático pausado")
+
+    def close(self):
+        self.closed = True
+        self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    Hs80Panel(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
