@@ -1,51 +1,39 @@
-# Monitor de bateria para fones sem fio
+﻿# Monitor de bateria para fones sem fio
 
-Aplicativo para Windows que mostra a bateria de fones sem fio compatíveis, consulta o dispositivo automaticamente e avisa quando a carga chega a 100%.
+Aplicativo para Windows que mostra a bateria de fones compatíveis e avisa quando a carga chega a 100%.
 
 ## Recursos
 
-- Painel escuro com indicador circular de bateria.
-- Consulta manual e atualização automática a cada 20 segundos.
-- Estimativa de autonomia restante baseada na autonomia máxima anunciada de 20 horas.
-- Aviso visual e sonoro ao completar a carga.
-- Compatibilidade genérica com Bluetooth LE (Battery Service) e com níveis HFP que o Windows já publica.
-- Leitura pelo receptor sem fio ou USB direto do Corsair HS80 RGB Wireless original.
-- Arquitetura preparada para adicionar protocolos de outras marcas e receptores proprietários.
-- Ícone na área de notificação com a porcentagem da bateria.
-- Opção para iniciar com o Windows e abrir minimizado na área de notificação.
+- Painel escuro com indicador de bateria e atualização automática.
+- Aviso visual e sonoro quando a carga completa.
+- Ícone próprio na bandeja do sistema com percentual da bateria.
+- Opção para iniciar com o Windows e abrir minimizado.
+- Leitura de Bluetooth LE pelo serviço padrão de bateria e de níveis Bluetooth/HFP que o Windows publica.
+- Leitor dedicado para o Corsair HS80 RGB Wireless original por USB/receptor sem fio.
 
-## Requisitos
+## Baixar e instalar no Windows
 
-- Windows 10 ou 11.
-- Python 3 instalado, incluindo o iniciador `py`.
-- Bluetooth no computador para leitura genérica de bateria via Windows ou Bluetooth LE.
-- O Corsair HS80 RGB Wireless original continua compatível pelo receptor USB ou cabo.
+1. Abra a página [Releases](https://github.com/Pedriinn1110/monitor_bateria_hs80/releases/latest) e baixe `MonitorBateriaFones.zip`.
+2. Extraia o ZIP inteiro para uma pasta, por exemplo `Documentos\\MonitorBateriaFones`. Não execute o EXE de dentro do ZIP.
+3. Abra `MonitorBateriaFones.exe`.
+4. Marque **Iniciar com o Windows** no painel para iniciar minimizado ao entrar no Windows.
 
-Não existe um protocolo universal para todos os fones. A leitura genérica funciona quando o fone publica o serviço padrão Battery Service via GATT ou quando o Windows já conhece a bateria Bluetooth/HFP do dispositivo. Receptores USB proprietários podem usar protocolos próprios e exigir leitores específicos. O HS80 MAX e o HS80 com fio ainda não têm leitores Corsair específicos neste projeto.
+O pacote inclui os componentes necessários e não exige instalar Python. Mantenha a pasta extraída completa, pois o executável depende dos arquivos que vêm junto no ZIP.
 
-## Iniciar
+## Executar pelo código-fonte
 
-1. Baixe ou clone este repositório.
-2. Dê dois cliques em `iniciar_hs80.bat`.
-3. O iniciador instala `hidapi`, `pystray`, `Pillow` e `bleak` se necessário e abre o painel.
+Requer Windows 10/11 e Python 3. `iniciar_monitor.bat` instala as dependências e abre o programa. Para gerar o pacote Windows, execute `compilar_windows.bat`; a saída fica em `dist\\MonitorBateriaFones`.
 
-O fone Bluetooth precisa estar ligado e próximo do computador. O HS80 precisa estar ligado e usar o receptor USB ou cabo.
+## Compatibilidade
 
-O percentual aparece no ícone da área de notificação; passe o cursor sobre ele para ver o estado completo. Fechar a janela a recolhe para a bandeja.
+Não existe um protocolo universal de bateria para fones. A leitura genérica funciona se o fone expõe o Bluetooth LE Battery Service padrão ou se o Windows publica a bateria do dispositivo. Alguns fones só mostram a carga no aplicativo da própria marca, e receptores USB proprietários podem exigir leitores específicos. O suporte dedicado Corsair neste projeto cobre o HS80 RGB Wireless original; outros modelos Corsair ainda podem não ser reconhecidos.
 
-Marque **Iniciar com o Windows** no painel para ativar a inicialização automática. O aplicativo será aberto minimizado na área de notificação, sem janela de terminal. Para sair do programa, clique com o botão direito no ícone e escolha **Sair**. Se o ícone estiver entre os ocultos, abra a seta `^` perto do relógio do Windows e arraste-o para a área principal, se preferir.
+A estimativa de autonomia de 20 horas é específica do HS80 RGB Wireless original. Para outros modelos, o programa mostra o nível de bateria disponível sem inventar uma autonomia nominal.
 
-## Estimativa de autonomia
+## Arquivos principais
 
-A estimativa baseada nas 20 horas nominais da Corsair é exibida apenas para o HS80 original. Para outros modelos, a autonomia varia e ainda não é inferida automaticamente.
-
-## Ícone
-
-`hs80_icon.ico` contém o ícone do monitor e é aplicado à janela e ao botão do programa na barra de tarefas. Para usá-lo no atalho, crie um atalho para `iniciar_hs80.bat`, abra **Propriedades → Atalho → Alterar ícone** e selecione esse arquivo. Atalhos do Windows (`.lnk`) não são incluídos porque guardam o caminho local de cada computador.
-
-## Arquivos
-
-- `hs80_aviso.py` — interface e leitura da bateria.
-- `iniciar_hs80.bat` — instala a dependência e inicia o painel.
-- `requirements.txt` — dependências Python.
-- `hs80_icon.ico` — ícone do aplicativo.
+- `monitor_bateria_fones.py`: interface e leitores de bateria.
+- `iniciar_monitor.bat`: execução pelo código-fonte.
+- `compilar_windows.bat`: geração do pacote Windows com PyInstaller.
+- `icone_fones.ico`: ícone da aplicação.
+- `requirements.txt`: dependências Python.

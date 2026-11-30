@@ -33,7 +33,7 @@ ACCENT = "#67e8c2"
 BLUE = "#69a7ff"
 AMBER = "#ffca70"
 STARTUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-STARTUP_NAME = "CorsairHS80BatteryMonitor"
+STARTUP_NAME = "MonitorBateriaFones"
 BATTERY_SERVICE_UUID = "0000180f-0000-1000-8000-00805f9b34fb"
 BATTERY_LEVEL_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
 HEADPHONE_NAME_HINTS = (
@@ -219,6 +219,8 @@ def tray_image(level):
 
 def startup_command():
     executable = sys.executable
+    if getattr(sys, "frozen", False):
+        return subprocess.list2cmdline([executable, "--minimized"])
     if executable.lower().endswith("python.exe"):
         windowless = executable[:-10] + "pythonw.exe"
         if os.path.isfile(windowless):
@@ -247,14 +249,15 @@ def set_startup(enabled):
                 pass
 
 
-class Hs80Panel:
+class HeadphoneBatteryPanel:
     def __init__(self, root, start_minimized=False):
         self.root = root
         self.root.title("Monitor de bateria dos fones")
         self.root.geometry("500x780")
         self.root.minsize(460, 740)
         self.root.configure(bg=BG)
-        icon_file = Path(__file__).with_name("hs80_icon.ico")
+        bundle_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        icon_file = bundle_dir / "icone_fones.ico"
         self.window_icon = None
         if icon_file.exists():
             try:
@@ -604,7 +607,7 @@ def main():
     parser.add_argument("--minimized", action="store_true", help="inicia oculto na área de notificação")
     args = parser.parse_args()
     root = tk.Tk()
-    Hs80Panel(root, start_minimized=args.minimized)
+    HeadphoneBatteryPanel(root, start_minimized=args.minimized)
     root.mainloop()
 
 

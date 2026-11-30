@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 cd /d "%~dp0"
 set "PYTHON=%LocalAppData%\Programs\Python\Launcher\py.exe"
 if not exist "%PYTHON%" set "PYTHON=%LocalAppData%\Programs\Python\Python313\python.exe"
@@ -11,4 +11,4 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-start "" "%PYTHONW%" "%~dp0hs80_aviso.py"
+start "" "%PYTHONW%" "%~dp0monitor_bateria_fones.py"
