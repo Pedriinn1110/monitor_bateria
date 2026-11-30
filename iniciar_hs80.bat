@@ -5,7 +5,7 @@ if not exist "%PYTHON%" set "PYTHON=%LocalAppData%\Programs\Python\Python313\pyt
 if not exist "%PYTHON%" set "PYTHON=py"
 set "PYTHONW=%LocalAppData%\Programs\Python\Launcher\pyw.exe"
 if not exist "%PYTHONW%" set "PYTHONW=%LocalAppData%\Programs\Python\Python313\pythonw.exe"
-"%PYTHON%" -m pip install --user --disable-pip-version-check -q hidapi pystray Pillow
+"%PYTHON%" -m pip install --user --disable-pip-version-check -q hidapi pystray Pillow bleak
 if errorlevel 1 (
   echo Nao foi possivel instalar as dependencias. Verifique se o Python e a internet estao disponiveis.
   pause

@@ -1,5 +1,7 @@
-"""Painel de bateria para Corsair HS80 RGB Wireless (modelo original)."""
+"""Monitor de bateria para fones Bluetooth e Corsair HS80 RGB Wireless."""
 
+import asyncio
+import ctypes
 import queue
 import os
 import subprocess
@@ -13,7 +15,7 @@ import winreg
 
 import hid
 import pystray
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 VENDOR_ID = 0x1B1C
 RECEIVER_PID = 0x0A6B
@@ -32,6 +34,36 @@ BLUE = "#69a7ff"
 AMBER = "#ffca70"
 STARTUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_NAME = "CorsairHS80BatteryMonitor"
+BATTERY_SERVICE_UUID = "0000180f-0000-1000-8000-00805f9b34fb"
+BATTERY_LEVEL_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
+HEADPHONE_NAME_HINTS = (
+    "headphone", "headset", "earbud", "earphone", "airpods", "buds", "sony",
+    "jbl", "bose", "sennheiser", "beats", "soundcore", "anker", "nothing",
+    "galaxy", "wf-", "wh-", "tws", "jabra", "poly", "plantronics", "hyperx",
+    "shokz", "skullcandy", "edifier", "marshall", "huawei", "xiaomi", "oneplus",
+    "oppo", "realme", "logitech", "audio-technica", "earfun", "technics",
+)
+
+
+class _Guid(ctypes.Structure):
+    _fields_ = [
+        ("data1", ctypes.c_ulong), ("data2", ctypes.c_ushort),
+        ("data3", ctypes.c_ushort), ("data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _DevPropKey(ctypes.Structure):
+    _fields_ = [("fmtid", _Guid), ("pid", ctypes.c_ulong)]
+
+
+def _guid(data1, data2, data3, data4):
+    return _Guid(data1, data2, data3, (ctypes.c_ubyte * 8)(*data4))
+
+
+BLUETOOTH_BATTERY_KEY = _DevPropKey(
+    _guid(0x104EA319, 0x6EE2, 0x4701, (0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5)), 2)
+DEVICE_FRIENDLY_NAME_KEY = _DevPropKey(
+    _guid(0xA45C254E, 0xDF1C, 0x4EFD, (0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0)), 14)
 
 
 def find_devices():
@@ -70,6 +102,100 @@ def read_battery(item):
         return None
     finally:
         device.close()
+
+
+def read_windows_bluetooth_batteries():
+    """Read battery percentages Windows already has for connected Bluetooth devices."""
+    cfgmgr = ctypes.WinDLL("CfgMgr32.dll")
+    enum_size = cfgmgr.CM_Get_Device_ID_List_SizeW
+    enum_size.argtypes = [ctypes.POINTER(ctypes.c_ulong), ctypes.c_wchar_p, ctypes.c_ulong]
+    enum_size.restype = ctypes.c_ulong
+    enum_list = cfgmgr.CM_Get_Device_ID_ListW
+    enum_list.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_wchar),
+                          ctypes.c_ulong, ctypes.c_ulong]
+    enum_list.restype = ctypes.c_ulong
+    locate = cfgmgr.CM_Locate_DevNodeW
+    locate.argtypes = [ctypes.POINTER(ctypes.c_ulong), ctypes.c_wchar_p, ctypes.c_ulong]
+    locate.restype = ctypes.c_ulong
+    get_property = cfgmgr.CM_Get_DevNode_PropertyW
+    get_property.argtypes = [
+        ctypes.c_ulong, ctypes.POINTER(_DevPropKey), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.c_ulong,
+    ]
+    get_property.restype = ctypes.c_ulong
+
+    def property_bytes(devinst, key, capacity):
+        data_type = ctypes.c_ulong()
+        size = ctypes.c_ulong(capacity)
+        buffer = (ctypes.c_ubyte * capacity)()
+        result = get_property(devinst, ctypes.byref(key), ctypes.byref(data_type),
+                              ctypes.cast(buffer, ctypes.c_void_p), ctypes.byref(size), 0)
+        if result != 0:
+            return None, None
+        return data_type.value, bytes(buffer[:size.value])
+
+    devices = []
+    seen = set()
+    # Windows publishes classic HFP and BLE battery readings on Bluetooth PnP nodes.
+    for enumerator in ("BTHHFENUM", "BTHENUM", "BTHLE", "BTHLEDEVICE"):
+        flags = 0x00000001 | 0x00000100  # enumerator filter + present devices only
+        count = ctypes.c_ulong()
+        if enum_size(ctypes.byref(count), enumerator, flags) != 0 or not count.value:
+            continue
+        ids = ctypes.create_unicode_buffer(count.value)
+        if enum_list(enumerator, ids, count.value, flags) != 0:
+            continue
+        for instance_id in ids[:].split("\0"):
+            if not instance_id:
+                continue
+            devinst = ctypes.c_ulong()
+            if locate(ctypes.byref(devinst), instance_id, 0) != 0:
+                continue
+            value_type, raw = property_bytes(devinst.value, BLUETOOTH_BATTERY_KEY, 4)
+            if value_type != 0x11 or not raw or raw[0] > 100:
+                continue
+            name_type, name_raw = property_bytes(devinst.value, DEVICE_FRIENDLY_NAME_KEY, 512)
+            if name_type == 0x12 and name_raw:
+                name = name_raw.decode("utf-16-le", errors="ignore").split("\0", 1)[0].strip()
+            else:
+                name = ""
+            hfp_node = instance_id.upper().startswith("BTHHFENUM\\")
+            if not hfp_node and not any(token in name.lower() for token in HEADPHONE_NAME_HINTS):
+                continue
+            identity = (name.lower(), raw[0])
+            if identity not in seen:
+                seen.add(identity)
+                devices.append((float(raw[0]), name or "Bluetooth headset"))
+    return devices
+
+
+async def read_ble_battery():
+    """Read the standard BLE Battery Service when a headset exposes it."""
+    from bleak import BleakClient, BleakScanner
+
+    discovered = await BleakScanner.discover(timeout=3.0, return_adv=True)
+    candidates = []
+    for device, advertisement in discovered.values():
+        name = (device.name or advertisement.local_name or "").strip()
+        services = {value.lower() for value in advertisement.service_uuids}
+        advertises_battery = BATTERY_SERVICE_UUID in services
+        likely_headset = any(token in name.lower() for token in HEADPHONE_NAME_HINTS)
+        if advertises_battery or likely_headset:
+            candidates.append((not advertises_battery, device, name))
+
+    candidates.sort(key=lambda item: item[0])
+    for _, device, name in candidates[:3]:
+        try:
+            async with BleakClient(device, timeout=4.0) as client:
+                characteristic = client.services.get_characteristic(BATTERY_LEVEL_UUID)
+                if characteristic is None:
+                    continue
+                value = await client.read_gatt_char(characteristic)
+                if value and 0 <= value[0] <= 100:
+                    return float(value[0]), name or device.address
+        except Exception:
+            continue
+    return None
 
 
 def tray_image(level):
@@ -124,10 +250,21 @@ def set_startup(enabled):
 class Hs80Panel:
     def __init__(self, root, start_minimized=False):
         self.root = root
-        self.root.title("HS80 • Monitor de bateria")
+        self.root.title("Monitor de bateria dos fones")
         self.root.geometry("500x780")
         self.root.minsize(460, 740)
         self.root.configure(bg=BG)
+        icon_file = Path(__file__).with_name("hs80_icon.ico")
+        self.window_icon = None
+        if icon_file.exists():
+            try:
+                self.window_icon = ImageTk.PhotoImage(Image.open(icon_file).convert("RGBA"))
+                self.root.iconphoto(True, self.window_icon)
+            except Exception:
+                try:
+                    self.root.iconbitmap(str(icon_file))
+                except tk.TclError:
+                    pass
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         if start_minimized:
             self.root.withdraw()
@@ -140,6 +277,7 @@ class Hs80Panel:
         self.closed = False
         self.was_full = False
         self.level = None
+        self.device_name = None
         self.tray_icon = None
 
         self._build()
@@ -158,8 +296,8 @@ class Hs80Panel:
             pystray.MenuItem("Sair", self._tray_exit),
         )
         self.tray_icon = pystray.Icon(
-            "Corsair HS80 Battery Monitor", tray_image(None),
-            "Corsair HS80: aguardando leitura", menu=menu,
+            "Wireless Headphone Battery Monitor", tray_image(None),
+            "Bateria dos fones: aguardando leitura", menu=menu,
         )
         try:
             self.tray_icon.run_detached()
@@ -168,8 +306,8 @@ class Hs80Panel:
 
     def _tray_status(self):
         if self.level is None:
-            return "HS80: aguardando leitura"
-        return f"Bateria do HS80: {self.level:.0f}%"
+            return "Fones: aguardando leitura"
+        return f"{self.device_name or 'Fone'}: {self.level:.0f}%"
 
     def _update_tray(self):
         if self.tray_icon is None:
@@ -204,9 +342,9 @@ class Hs80Panel:
         mark.create_text(23, 23, text="⌁", fill=ACCENT, font=("Segoe UI Symbol", 25, "bold"))
         titles = tk.Frame(head, bg=BG)
         titles.pack(side="left", padx=11)
-        tk.Label(titles, text="HS80  /  BATERIA", bg=BG, fg=TEXT,
+        tk.Label(titles, text="FONES  /  BATERIA", bg=BG, fg=TEXT,
                  font=("Segoe UI", 13, "bold")).pack(anchor="w")
-        tk.Label(titles, text="Monitor do headset sem fio", bg=BG, fg=MUTED,
+        tk.Label(titles, text="Monitor de fones sem fio", bg=BG, fg=MUTED,
                  font=("Segoe UI", 9)).pack(anchor="w", pady=(2, 0))
         self.live_dot = tk.Label(head, text="●  AO VIVO", bg=BG, fg=ACCENT,
                                  font=("Segoe UI", 9, "bold"))
@@ -228,7 +366,7 @@ class Hs80Panel:
         self.updated.pack(pady=(0, 18))
 
         self.banner = tk.Frame(outer, bg="#12342f", padx=14, pady=12)
-        self.banner_text = tk.Label(self.banner, text="✓  Carga completa — pode desconectar o headset",
+        self.banner_text = tk.Label(self.banner, text="✓  Carga completa — pode desconectar o fone",
                                     bg="#12342f", fg=ACCENT, font=("Segoe UI", 10, "bold"))
         self.banner_text.pack(anchor="w")
 
@@ -250,7 +388,7 @@ class Hs80Panel:
         self.runtime_value.pack(anchor="w", pady=(4, 0))
         tk.Label(runtime, text="≈", bg=CARD, fg=ACCENT,
                  font=("Segoe UI", 22, "bold")).pack(side="right", padx=(8, 2))
-        self.runtime_note = tk.Label(outer, text="Estimativa baseada na autonomia máxima anunciada; o uso real varia.",
+        self.runtime_note = tk.Label(outer, text="A autonomia nominal depende do modelo do fone.",
                                      bg=BG, fg="#697891", font=("Segoe UI", 8))
         self.runtime_note.pack(anchor="w", pady=(0, 3))
 
@@ -305,7 +443,9 @@ class Hs80Panel:
             c.itemconfigure(self.value_text, text="--%")
             c.itemconfigure(self.sub_text, text="AGUARDANDO LEITURA")
 
-    def _format_runtime(self, level):
+    def _format_runtime(self, level, device_name):
+        if device_name != "Corsair HS80":
+            return "Autonomia por modelo em breve"
         if level <= 0:
             return "Quase sem bateria"
         remaining_minutes = round(RATED_HOURS * 60 * level / 100)
@@ -341,19 +481,27 @@ class Hs80Panel:
             return
         try:
             items = find_devices()
-            if not items:
-                self.results.put(("missing", None))
-                return
             for item in items:
                 try:
                     level = read_battery(item)
                 except Exception:
                     level = None
                 if level is not None:
-                    name = "USB direto" if item["product_id"] == HEADSET_PID else "Receptor sem fio"
-                    self.results.put(("ok", level, name))
+                    name = "Corsair HS80"
+                    connection = "USB direto" if item["product_id"] == HEADSET_PID else "Receptor sem fio"
+                    self.results.put(("ok", level, name, connection))
                     return
-            self.results.put(("unavailable", None))
+            windows_batteries = read_windows_bluetooth_batteries()
+            if windows_batteries:
+                level, name = windows_batteries[0]
+                self.results.put(("ok", level, name, "Bluetooth"))
+                return
+            ble_result = asyncio.run(read_ble_battery())
+            if ble_result is not None:
+                level, name = ble_result
+                self.results.put(("ok", level, name, "Bluetooth LE"))
+                return
+            self.results.put(("unavailable" if items else "missing", None))
         except Exception as exc:
             self.results.put(("error", str(exc)))
         finally:
@@ -375,12 +523,14 @@ class Hs80Panel:
         self.refresh_button.configure(state="normal", text="↻   Consultar agora")
         state = result[0]
         if state == "ok":
-            _, level, connection = result
+            _, level, device_name, connection = result
             self.level = level
+            self.device_name = device_name
             self._draw_gauge(level)
             self._update_tray()
-            self.runtime_value.configure(text=self._format_runtime(level))
-            self.status.configure(text="Conectado e recebendo dados", fg=ACCENT)
+            self.runtime_value.configure(text=self._format_runtime(level, device_name))
+            status_name = device_name if len(device_name) <= 24 else device_name[:21] + "…"
+            self.status.configure(text=f"Conectado: {status_name}", fg=ACCENT)
             self.updated.configure(text=f"Atualizado às {datetime.now():%H:%M:%S}")
             self.connection_card.winfo_children()[-1].configure(text=connection)
             self.refresh_card.winfo_children()[-1].configure(
@@ -391,7 +541,7 @@ class Hs80Panel:
                 self.root.bell()
                 if self.tray_icon is not None:
                     try:
-                        self.tray_icon.notify("O headset chegou a 100% de carga.", "Corsair HS80")
+                        self.tray_icon.notify("O fone chegou a 100% de carga.", "Bateria dos fones")
                     except Exception:
                         pass
                 self.was_full = True
@@ -400,10 +550,11 @@ class Hs80Panel:
                 self.was_full = False
         elif state == "missing":
             self.level = None
+            self.device_name = None
             self._draw_gauge(None)
             self._update_tray()
             self.runtime_value.configure(text="Aguardando nível da bateria")
-            self.status.configure(text="Receptor USB não encontrado", fg=AMBER)
+            self.status.configure(text="Nenhum fone compatível encontrado", fg=AMBER)
             self.connection_card.winfo_children()[-1].configure(text="Desconectado")
             self.live_dot.configure(text="●  OFFLINE", fg=AMBER)
         elif state == "unavailable":
