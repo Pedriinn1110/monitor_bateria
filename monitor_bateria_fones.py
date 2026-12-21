@@ -22,6 +22,7 @@ RECEIVER_PID = 0x0A6B
 HEADSET_PID = 0x0A69
 USAGE_PAGE = 0xFF42
 POLL_SECONDS = 20
+LOW_BATTERY_THRESHOLD = 30
 RATED_HOURS = 20  # autonomia máxima anunciada pela Corsair para o HS80 RGB Wireless original
 
 BG = "#0b1020"
@@ -279,6 +280,7 @@ class HeadphoneBatteryPanel:
         self.busy = False
         self.closed = False
         self.was_full = False
+        self.was_low = False
         self.level = None
         self.device_name = None
         self.tray_icon = None
@@ -551,6 +553,19 @@ class HeadphoneBatteryPanel:
             elif level < 100:
                 self.banner.pack_forget()
                 self.was_full = False
+            if level <= LOW_BATTERY_THRESHOLD and not self.was_low:
+                self.root.bell()
+                if self.tray_icon is not None:
+                    try:
+                        self.tray_icon.notify(
+                            f"A bateria do fone está em {level:.0f}%. Conecte o carregador.",
+                            "Bateria baixa",
+                        )
+                    except Exception:
+                        pass
+                self.was_low = True
+            elif level > LOW_BATTERY_THRESHOLD:
+                self.was_low = False
         elif state == "missing":
             self.level = None
             self.device_name = None
