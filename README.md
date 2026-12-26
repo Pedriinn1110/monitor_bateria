@@ -5,8 +5,8 @@ Aplicativo para Windows que mostra a bateria de fones compatíveis e avisa quand
 ## Recursos
 
 - Painel escuro com indicador de bateria e atualização automática.
-- Aviso visual e sonoro quando a carga completa.
-- Aviso sonoro e notificação quando a bateria chega a 30% ou menos, uma vez por ciclo até recarregar acima de 30%.
+- Ao detectar 30% ou menos ou carga completa (100%), o monitor abre uma janela em primeiro plano, toca o som de aviso do Windows e envia uma notificação pela bandeja, inclusive com o painel oculto.
+- Fechar o aviso mantém o monitor ativo. O aviso de bateria baixa volta a ficar disponível acima de 30% e o de carga completa, abaixo de 100%.
 - Ícone próprio na bandeja do sistema com percentual da bateria.
 - Opção para iniciar com o Windows e abrir minimizado.
 - Leitura de Bluetooth LE pelo serviço padrão de bateria e de níveis Bluetooth/HFP que o Windows publica.

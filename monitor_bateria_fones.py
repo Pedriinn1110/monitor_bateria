@@ -12,6 +12,7 @@ import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 import winreg
+import winsound
 
 import hid
 import pystray
@@ -89,14 +90,14 @@ def read_battery(item):
         device.set_nonblocking(0)
         packet = bytearray(64)
         packet[0:4] = bytes((0x02, endpoint, 0x02, 0x0F))
-        if device.write(packet) < 0:
+        if device.write(packet) != len(packet):
             return None
         deadline = time.monotonic() + 1.5
         while time.monotonic() < deadline:
             response = device.read(64, 200)
             if len(response) >= 6 and response[0] == 0x01:
                 expected_channel = endpoint - 0x08
-                if response[1] == expected_channel and response[2:4] == [0x02, 0x00]:
+                if bytes(response[1:4]) == bytes((expected_channel, 0x02, 0x00)):
                     tenths = response[4] | (response[5] << 8)
                     if 0 <= tenths <= 1000:
                         return tenths / 10
@@ -202,7 +203,7 @@ async def read_ble_battery():
 def tray_image(level):
     image = Image.new("RGBA", (64, 64), (11, 16, 32, 255))
     draw = ImageDraw.Draw(image)
-    color = (255, 202, 112) if level is not None and level < 30 else (103, 232, 194)
+    color = (255, 202, 112) if level is not None and level <= LOW_BATTERY_THRESHOLD else (103, 232, 194)
     draw.rounded_rectangle((2, 2, 62, 62), radius=16, fill=(20, 28, 46), outline=(44, 59, 82), width=2)
     draw.arc((9, 9, 55, 55), start=0, end=359, fill=(48, 62, 84), width=5)
     if level is not None:
@@ -213,7 +214,7 @@ def tray_image(level):
         font = ImageFont.truetype(font_path, 22 if level is None or level < 100 else 17)
     except OSError:
         font = ImageFont.load_default()
-    label = "--" if level is None else f"{level:.0f}"
+    label = "--" if level is None else str(int(level))
     draw.text((32, 33), label, fill=(238, 243, 255), font=font, anchor="mm")
     return image
 
@@ -279,8 +280,8 @@ class HeadphoneBatteryPanel:
         self.startup = tk.BooleanVar(value=startup_enabled())
         self.busy = False
         self.closed = False
-        self.was_full = False
-        self.was_low = False
+        self.last_alert = None
+        self.popup = None
         self.level = None
         self.device_name = None
         self.tray_icon = None
@@ -312,7 +313,7 @@ class HeadphoneBatteryPanel:
     def _tray_status(self):
         if self.level is None:
             return "Fones: aguardando leitura"
-        return f"{self.device_name or 'Fone'}: {self.level:.0f}%"
+        return f"{self.device_name or 'Fone'}: {self.level:g}%"
 
     def _update_tray(self):
         if self.tray_icon is None:
@@ -370,9 +371,9 @@ class HeadphoneBatteryPanel:
                                 font=("Segoe UI", 9))
         self.updated.pack(pady=(0, 18))
 
-        self.banner = tk.Frame(outer, bg="#12342f", padx=14, pady=12)
-        self.banner_text = tk.Label(self.banner, text="✓  Carga completa — pode desconectar o fone",
-                                    bg="#12342f", fg=ACCENT, font=("Segoe UI", 10, "bold"))
+        self.banner = tk.Frame(outer, bg=CARD_HI, padx=14, pady=12)
+        self.banner_text = tk.Label(self.banner, bg=CARD_HI, wraplength=380,
+                                    font=("Segoe UI", 10, "bold"))
         self.banner_text.pack(anchor="w")
 
         details = tk.Frame(outer, bg=BG)
@@ -439,10 +440,10 @@ class HeadphoneBatteryPanel:
         c.delete("ring")
         c.create_oval(26, 26, 224, 224, outline="#26334b", width=12, tags="ring")
         if value is not None:
-            color = ACCENT if value >= 30 else AMBER
+            color = AMBER if value <= LOW_BATTERY_THRESHOLD else ACCENT
             c.create_arc(26, 26, 224, 224, start=90, extent=-max(1, min(value, 100)) * 3.6,
                          style="arc", outline=color, width=12, tags="ring")
-            c.itemconfigure(self.value_text, text=f"{value:.0f}%")
+            c.itemconfigure(self.value_text, text=f"{value:g}%")
             c.itemconfigure(self.sub_text, text="BATERIA ATUAL")
         else:
             c.itemconfigure(self.value_text, text="--%")
@@ -517,11 +518,71 @@ class HeadphoneBatteryPanel:
             return
         try:
             while True:
-                result = self.results.get_nowait()
-                self._handle_result(result)
+                self._handle_result(self.results.get_nowait())
         except queue.Empty:
             pass
-        self.root.after(100, self._drain_results)
+        finally:
+            if not self.closed:
+                self.root.after(100, self._drain_results)
+
+    def _dismiss_popup(self):
+        if self.popup is not None:
+            self.popup.destroy()
+            self.popup = None
+
+    def _show_popup(self, title, message, color):
+        popup = tk.Toplevel(self.root, bg=CARD, padx=18, pady=14)
+        self.popup = popup
+        popup.title("Bateria dos fones")
+        popup.protocol("WM_DELETE_WINDOW", self._dismiss_popup)
+        popup.attributes("-topmost", True)
+        popup.resizable(False, False)
+        tk.Label(popup, text=title, bg=CARD, fg=color,
+                 font=("Segoe UI", 13, "bold")).pack(anchor="w")
+        tk.Label(popup, text=message, bg=CARD, fg=TEXT, wraplength=340,
+                 justify="left", font=("Segoe UI", 10)).pack(anchor="w", pady=10)
+        tk.Button(popup, text="Fechar", command=self._dismiss_popup,
+                  relief="flat", bg=color, padx=16).pack(anchor="e")
+        popup.update_idletasks()
+        x = (popup.winfo_screenwidth() - popup.winfo_reqwidth()) // 2
+        y = (popup.winfo_screenheight() - popup.winfo_reqheight()) // 2
+        popup.geometry(f"+{max(0, x)}+{max(0, y)}")
+        popup.lift()
+
+    def _update_alert(self, level, name):
+        if level <= LOW_BATTERY_THRESHOLD:
+            title = "Bateria baixa"
+            message = f"{name} está com {level:g}% de bateria. Conecte o carregador."
+            color = AMBER
+        elif level >= 100:
+            title = "Carga completa"
+            message = f"{name} chegou a 100%. Pode desconectar o carregador."
+            color = ACCENT
+        else:
+            self.last_alert = None
+            self.banner.pack_forget()
+            self._dismiss_popup()
+            return
+
+        self.banner_text.configure(text=message, fg=color)
+        self.banner.pack(fill="x", pady=(0, 4), after=self.hero)
+        if self.last_alert == (name, title):
+            return
+        self._dismiss_popup()
+        try:
+            self._show_popup(title, message, color)
+            self.last_alert = (name, title)
+        except tk.TclError:
+            self._dismiss_popup()
+        try:
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        except RuntimeError:
+            self.root.bell()
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.notify(message, title)
+            except Exception:
+                pass
 
     def _handle_result(self, result):
         self.busy = False
@@ -532,6 +593,7 @@ class HeadphoneBatteryPanel:
             self.level = level
             self.device_name = device_name
             self._draw_gauge(level)
+            self._update_alert(level, device_name)
             self._update_tray()
             self.runtime_value.configure(text=self._format_runtime(level, device_name))
             status_name = device_name if len(device_name) <= 24 else device_name[:21] + "…"
@@ -541,32 +603,9 @@ class HeadphoneBatteryPanel:
             self.refresh_card.winfo_children()[-1].configure(
                 text="Monitoramento ativo" if self.auto.get() else "Automático pausado")
             self.live_dot.configure(text="●  AO VIVO", fg=ACCENT)
-            if level >= 100 and not self.was_full:
-                self.banner.pack(fill="x", pady=(0, 4), after=self.hero)
-                self.root.bell()
-                if self.tray_icon is not None:
-                    try:
-                        self.tray_icon.notify("O fone chegou a 100% de carga.", "Bateria dos fones")
-                    except Exception:
-                        pass
-                self.was_full = True
-            elif level < 100:
-                self.banner.pack_forget()
-                self.was_full = False
-            if level <= LOW_BATTERY_THRESHOLD and not self.was_low:
-                self.root.bell()
-                if self.tray_icon is not None:
-                    try:
-                        self.tray_icon.notify(
-                            f"A bateria do fone está em {level:.0f}%. Conecte o carregador.",
-                            "Bateria baixa",
-                        )
-                    except Exception:
-                        pass
-                self.was_low = True
-            elif level > LOW_BATTERY_THRESHOLD:
-                self.was_low = False
         elif state == "missing":
+            self.banner.pack_forget()
+            self._dismiss_popup()
             self.level = None
             self.device_name = None
             self._draw_gauge(None)
