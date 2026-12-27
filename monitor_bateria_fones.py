@@ -2,8 +2,11 @@
 
 import asyncio
 import ctypes
-import queue
+import io
+import math
 import os
+import queue
+import struct
 import subprocess
 import sys
 import threading
@@ -11,6 +14,7 @@ import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
+import wave
 import winreg
 import winsound
 
@@ -66,6 +70,27 @@ BLUETOOTH_BATTERY_KEY = _DevPropKey(
     _guid(0x104EA319, 0x6EE2, 0x4701, (0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5)), 2)
 DEVICE_FRIENDLY_NAME_KEY = _DevPropKey(
     _guid(0xA45C254E, 0xDF1C, 0x4EFD, (0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0)), 14)
+
+
+def _play_alert_sound():
+    """Play one soft pulse on a worker thread, independent of system alerts."""
+    rate = 44100
+    samples = bytearray()
+    for index in range(int(rate * 0.28)):
+        t = index / rate
+        envelope = min(1, t / 0.009) * math.exp(-23 * t)
+        pulse = math.sin(math.tau * 740 * t) + 0.18 * math.sin(math.tau * 1130 * t)
+        samples.extend(struct.pack("<h", round(6000 * envelope * pulse)))
+
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as audio:
+        audio.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        audio.writeframes(samples)
+    try:
+        winsound.PlaySound(buffer.getvalue(), winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+    except RuntimeError:
+        # Keep monitoring silently if the audio device is unavailable.
+        pass
 
 
 def find_devices():
@@ -281,7 +306,6 @@ class HeadphoneBatteryPanel:
         self.busy = False
         self.closed = False
         self.last_alert = None
-        self.popup = None
         self.level = None
         self.device_name = None
         self.tray_icon = None
@@ -525,30 +549,6 @@ class HeadphoneBatteryPanel:
             if not self.closed:
                 self.root.after(100, self._drain_results)
 
-    def _dismiss_popup(self):
-        if self.popup is not None:
-            self.popup.destroy()
-            self.popup = None
-
-    def _show_popup(self, title, message, color):
-        popup = tk.Toplevel(self.root, bg=CARD, padx=18, pady=14)
-        self.popup = popup
-        popup.title("Bateria dos fones")
-        popup.protocol("WM_DELETE_WINDOW", self._dismiss_popup)
-        popup.attributes("-topmost", True)
-        popup.resizable(False, False)
-        tk.Label(popup, text=title, bg=CARD, fg=color,
-                 font=("Segoe UI", 13, "bold")).pack(anchor="w")
-        tk.Label(popup, text=message, bg=CARD, fg=TEXT, wraplength=340,
-                 justify="left", font=("Segoe UI", 10)).pack(anchor="w", pady=10)
-        tk.Button(popup, text="Fechar", command=self._dismiss_popup,
-                  relief="flat", bg=color, padx=16).pack(anchor="e")
-        popup.update_idletasks()
-        x = (popup.winfo_screenwidth() - popup.winfo_reqwidth()) // 2
-        y = (popup.winfo_screenheight() - popup.winfo_reqheight()) // 2
-        popup.geometry(f"+{max(0, x)}+{max(0, y)}")
-        popup.lift()
-
     def _update_alert(self, level, name):
         if level <= LOW_BATTERY_THRESHOLD:
             title = "Bateria baixa"
@@ -561,28 +561,14 @@ class HeadphoneBatteryPanel:
         else:
             self.last_alert = None
             self.banner.pack_forget()
-            self._dismiss_popup()
             return
 
         self.banner_text.configure(text=message, fg=color)
         self.banner.pack(fill="x", pady=(0, 4), after=self.hero)
         if self.last_alert == (name, title):
             return
-        self._dismiss_popup()
-        try:
-            self._show_popup(title, message, color)
-            self.last_alert = (name, title)
-        except tk.TclError:
-            self._dismiss_popup()
-        try:
-            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
-        except RuntimeError:
-            self.root.bell()
-        if self.tray_icon is not None:
-            try:
-                self.tray_icon.notify(message, title)
-            except Exception:
-                pass
+        self.last_alert = (name, title)
+        threading.Thread(target=_play_alert_sound, daemon=True).start()
 
     def _handle_result(self, result):
         self.busy = False
@@ -605,7 +591,6 @@ class HeadphoneBatteryPanel:
             self.live_dot.configure(text="●  AO VIVO", fg=ACCENT)
         elif state == "missing":
             self.banner.pack_forget()
-            self._dismiss_popup()
             self.level = None
             self.device_name = None
             self._draw_gauge(None)

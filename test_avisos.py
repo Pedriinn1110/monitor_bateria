@@ -8,35 +8,46 @@ class BatteryAlerts(unittest.TestCase):
     def setUp(self):
         self.panel = monitor.HeadphoneBatteryPanel.__new__(monitor.HeadphoneBatteryPanel)
         self.panel.last_alert = None
-        self.panel.popup = None
+        self.panel.root = Mock()
         self.panel.banner = Mock()
         self.panel.banner_text = Mock()
         self.panel.hero = Mock()
         self.panel.tray_icon = Mock()
-        self.panel._show_popup = Mock()
+        self.worker = self.enterContext(patch.object(monitor.threading, "Thread"))
+        self.popup = self.enterContext(patch.object(monitor.tk, "Toplevel"))
         self.beep = self.enterContext(patch.object(monitor.winsound, "MessageBeep"))
 
     def test_thresholds_and_rearming(self):
-        for level in (30.1, 30, 29, 0, 31, 25, 99.9, 100, 100, 99.9, 100):
+        levels = (30.1, 30, 29, 0, 31, 25, 99.9, 100, 100, 99.9, 100)
+        counts = (0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 4)
+        for level, count in zip(levels, counts):
             self.panel._update_alert(level, "Corsair HS80")
-        titles = [call.args[0] for call in self.panel._show_popup.call_args_list]
-        self.assertEqual(titles, ["Bateria baixa"] * 2 + ["Carga completa"] * 2)
-        self.assertEqual(self.beep.call_count, 4)
-        self.assertEqual(self.panel.tray_icon.notify.call_count, 4)
+            self.assertEqual(self.worker.return_value.start.call_count, count)
+        self.worker.assert_called_with(target=monitor._play_alert_sound, daemon=True)
+        self.popup.assert_not_called()
+        self.panel.root.assert_not_called()
+        self.assertEqual(self.panel.root.method_calls, [])
+        self.beep.assert_not_called()
+        self.panel.tray_icon.notify.assert_not_called()
 
-    def test_tray_failure_does_not_block_popup(self):
-        self.panel.tray_icon.notify.side_effect = OSError()
-        self.panel._update_alert(30, "Corsair HS80")
+    def test_alerts_with_hidden_panel_and_no_tray(self):
         self.panel.tray_icon = None
+        self.panel._update_alert(30, "Corsair HS80")
+        self.assertIn("30%", self.panel.banner_text.configure.call_args.kwargs["text"])
         self.panel._update_alert(100, "Corsair HS80")
-        self.assertEqual(self.panel._show_popup.call_count, 2)
-        self.assertEqual(self.beep.call_count, 2)
+        self.assertIn("100%", self.panel.banner_text.configure.call_args.kwargs["text"])
+        self.assertEqual(self.worker.return_value.start.call_count, 2)
+        self.panel._update_alert(80, "Corsair HS80")
+        self.panel.banner.pack_forget.assert_called_once()
 
-    def test_retry_failed_window(self):
-        self.panel._show_popup.side_effect = [monitor.tk.TclError(), None]
-        for _ in range(3):
-            self.panel._update_alert(100, "Corsair HS80")
-        self.assertEqual(self.panel._show_popup.call_count, 2)
+    def test_audio_unavailable_stays_silent(self):
+        with patch.object(monitor.winsound, "PlaySound", side_effect=RuntimeError) as play:
+            monitor._play_alert_sound()
+        play.assert_called_once()
+        data, flags = play.call_args.args
+        self.assertEqual(data[:4], b"RIFF")
+        self.assertEqual(flags, monitor.winsound.SND_MEMORY | monitor.winsound.SND_NODEFAULT)
+        self.beep.assert_not_called()
 
     def test_hs80_reports(self):
         for pid, channel in ((monitor.HEADSET_PID, 0), (monitor.RECEIVER_PID, 1)):
