@@ -5,7 +5,7 @@ Aplicativo para Windows que mostra a bateria de fones compatíveis e avisa quand
 ## Recursos
 
 - Painel escuro com indicador de bateria e atualização automática.
-- Um toque suave de 0,28 segundo avisa quando a carga chega a 30% ou menos e quando atinge 100%. O monitor continua em segundo plano, sem abrir janelas nem enviar notificações.
+- Um toque de aproximadamente meio segundo avisa quando a carga chega a 30% ou menos e quando atinge 100%. O monitor continua em segundo plano, sem abrir janelas nem enviar notificações.
 - O aviso de bateria baixa volta a ficar disponível acima de 30% e o de carga completa, abaixo de 100%. Abra o painel pela bandeja para consultar a carga e a mensagem correspondente.
 - Ícone próprio na bandeja do sistema com percentual da bateria.
 - Opção para iniciar com o Windows e abrir minimizado.
@@ -37,5 +37,6 @@ A estimativa de autonomia de 20 horas é específica do HS80 RGB Wireless origin
 - `monitor_bateria_fones.py`: interface e leitores de bateria.
 - `iniciar_monitor.bat`: execução pelo código-fonte.
 - `compilar_windows.bat`: geração do pacote Windows com PyInstaller.
+- `alerta_bateria.wav`: som dos dois avisos, convertido de `lucadialessandro-alert-sound-230091.mp3`. Mantenha o WAV junto do script ao executar pelo código-fonte.
 - `icone_fones.ico`: ícone da aplicação.
 - `requirements.txt`: dependências Python.

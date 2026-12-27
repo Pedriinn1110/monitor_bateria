@@ -2,11 +2,8 @@
 
 import asyncio
 import ctypes
-import io
-import math
 import os
 import queue
-import struct
 import subprocess
 import sys
 import threading
@@ -14,7 +11,6 @@ import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
-import wave
 import winreg
 import winsound
 
@@ -73,23 +69,12 @@ DEVICE_FRIENDLY_NAME_KEY = _DevPropKey(
 
 
 def _play_alert_sound():
-    """Play one soft pulse on a worker thread, independent of system alerts."""
-    rate = 44100
-    samples = bytearray()
-    for index in range(int(rate * 0.28)):
-        t = index / rate
-        envelope = min(1, t / 0.009) * math.exp(-23 * t)
-        pulse = math.sin(math.tau * 740 * t) + 0.18 * math.sin(math.tau * 1130 * t)
-        samples.extend(struct.pack("<h", round(6000 * envelope * pulse)))
-
-    buffer = io.BytesIO()
-    with wave.open(buffer, "wb") as audio:
-        audio.setparams((1, 2, rate, 0, "NONE", "not compressed"))
-        audio.writeframes(samples)
+    """Play the bundled alert once on the background thread."""
     try:
-        winsound.PlaySound(buffer.getvalue(), winsound.SND_MEMORY | winsound.SND_NODEFAULT)
-    except RuntimeError:
-        # Keep monitoring silently if the audio device is unavailable.
+        audio = Path(__file__).with_name("alerta_bateria.wav").read_bytes()
+        winsound.PlaySound(audio, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+    except (OSError, RuntimeError):
+        # A missing file or unavailable output must not trigger a system beep.
         pass
 
 

@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import monitor_bateria_fones as monitor
@@ -45,8 +46,15 @@ class BatteryAlerts(unittest.TestCase):
             monitor._play_alert_sound()
         play.assert_called_once()
         data, flags = play.call_args.args
-        self.assertEqual(data[:4], b"RIFF")
+        self.assertEqual(data, Path(__file__).with_name("alerta_bateria.wav").read_bytes())
         self.assertEqual(flags, monitor.winsound.SND_MEMORY | monitor.winsound.SND_NODEFAULT)
+        self.beep.assert_not_called()
+
+    def test_missing_sound_does_not_trigger_system_warning(self):
+        with patch.object(Path, "read_bytes", side_effect=FileNotFoundError), \
+                patch.object(monitor.winsound, "PlaySound") as play:
+            monitor._play_alert_sound()
+        play.assert_not_called()
         self.beep.assert_not_called()
 
     def test_hs80_reports(self):
